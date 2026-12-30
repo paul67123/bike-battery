@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bike battery</title>
+<style>
+body{margin:0;background:#101418;color:#f2f5f7;font:18px/1.4 system-ui,sans-serif;text-align:center}
+main{max-width:30rem;margin:auto;padding:1.5rem 1rem}
+#pct{font-size:36vw;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+@media(min-width:30rem){#pct{font-size:10rem}}
+.stale{opacity:.35}
+#status{min-height:3em;color:#c3ccd4}
+button{font:inherit;min-height:60px;width:100%;border:0;border-radius:12px;margin:.5rem 0;background:#2f81f7;color:#fff;font-weight:600}
+button.alt{background:#2b333b}
+button:disabled{opacity:.5}
+details{text-align:left;margin-top:1rem}
+summary{padding:.75rem 0}
+pre{font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:16rem;overflow:auto;background:#1a2026;padding:.5rem}
+</style>
+</head>
+<body>
+<main>
+<div id="pct" class="stale">--%</div>
+<div id="extra">Assist: --</div>
+<p id="status" role="status">Close eSync, switch the bike on, then tap Connect.</p>
+<button id="go">Connect</button>
+<details><summary>Raw data (for testing)</summary>
+<button id="copy" class="alt">Copy log</button>
+<pre id="log"></pre></details>
+</main>
+<script>
+// Byte positions and commands taken from an HCI log of eSync with an Interface X.
+// Unofficial. Only commands that eSync itself sent are used.
+const $ = id => document.getElementById(id);
+const SERVICE = 0xA7E0, NOTIFY = 0xA7E0, WRITE = 0xA7E1;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+let device, last = 0, session = 0, lines = [];
+
+function log(tag, b) {
+  lines.push(new Date().toTimeString().slice(0, 8) + ' ' + tag + ' ' + (typeof b === 'string' ? b : hex(b)));
+  if (lines.length > 1000) lines.shift();
+  $('log').textContent = lines.slice(-60).join('\n');
+}
+function say(t) { $('status').textContent = t; }
+function command(...start) { const b = new Uint8Array(20); b.set(start); return b; }
+function hello() {               // 0x50: seconds since midnight, then eSync's fixed values
+  const d = new Date(), s = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+  const b = command(0x50, s & 255, s >> 8 & 255, s >> 16 & 255, 0x50, 0xC3, 0, 0, 0, 0x78, 0x5A, 0x64);
+  b[18] = 1;
+  return b;
+}
+function onData(e) {
+  const v = e.target.value, b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  log('RX', b);
+  if (b.length < 16 || b[0] !== 0x10) return;
+  if (b[10] > 100) { say('Unexpected battery value: ' + b[10]); return; }
+  $('pct').textContent = b[10] + '%';
+  $('pct').classList.remove('stale');
+  $('extra').textContent = 'Assist: ' + (b[15] === 0 ? 'Off' : b[15]);
+  last = Date.now();
+  say('Connected');
+}
+async function connect() {
+  const me = ++session;
+  $('go').disabled = true;
+  try {
+    if (!navigator.bluetooth) throw new Error('This browser has no Web Bluetooth. Use Chrome on Android, on an https:// page.');
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Yamaha' }], optionalServices: [SERVICE] });
+    device.ongattserverdisconnected = () => {
+      session++; $('pct').classList.add('stale'); $('go').disabled = false; say('Disconnected. Tap Connect to retry.');
+    };
+    say('Connecting…');
+    const svc = await (await device.gatt.connect()).getPrimaryService(SERVICE);
+    const rx = await svc.getCharacteristic(NOTIFY), tx = await svc.getCharacteristic(WRITE);
+    rx.addEventListener('characteristicvaluechanged', onData);
+    await rx.startNotifications();
+    const send = async b => { log('TX', b); await tx.writeValueWithResponse(b); };
+    say('Starting…');
+    await sleep(800);
+    await send(hello());               await sleep(850);
+    await send(command(0xA0, 0x40));   await sleep(4000);   // bike replies with ID text
+    await send(hello());               await sleep(850);
+    await send(command(0xA0, 0x10));   await sleep(850);
+    await send(hello());               await sleep(850);
+    last = Date.now();
+    try { await navigator.wakeLock.request('screen'); } catch {}
+    while (me === session) {
+      await send(command(0x40));
+      await sleep(1400);
+      if (Date.now() - last > 8000) { $('pct').classList.add('stale'); say('Connected, but no battery data. Copy the raw log below.'); }
+    }
+  } catch (err) {
+    if (me !== session) return;
+    session++;
+    log('ERR', String(err));
+    if (device && device.gatt.connected) device.gatt.disconnect();
+    say(err.name === 'NotFoundError' ? 'No bike chosen. Tap Connect to retry.' : err.message);
+    $('go').disabled = false;
+  }
+}
+$('go').onclick = connect;
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(lines.join('\n')); $('copy').textContent = 'Copied'; }
+  catch { $('copy').textContent = 'Copy failed: select the text instead'; }
+};
+</script>
+</body>
+</html>
