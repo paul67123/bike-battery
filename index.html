@@ -10,6 +10,8 @@ main{max-width:30rem;margin:auto;padding:1.5rem 1rem}
 #pct{font-size:36vw;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
 @media(min-width:30rem){#pct{font-size:10rem}}
 .stale{opacity:.35}
+#extra,#range,#odo{font-size:20px}
+#offline{font-size:15px;color:#c3ccd4}
 #status{min-height:3em;color:#c3ccd4}
 button{font:inherit;min-height:60px;width:100%;border:0;border-radius:12px;margin:.5rem 0;background:#2f81f7;color:#fff;font-weight:600}
 button.alt{background:#2b333b}
@@ -23,8 +25,11 @@ pre{font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:16rem;ov
 <main>
 <div id="pct" class="stale">--%</div>
 <div id="extra">Assist: --</div>
+<div id="range">Range: --</div>
+<div id="odo">Total distance: --</div>
 <p id="status" role="status">Close eSync, switch the bike on, then tap Connect.</p>
 <button id="go">Connect</button>
+<p id="offline"></p>
 <details><summary>Raw data (for testing)</summary>
 <button id="copy" class="alt">Copy log</button>
 <pre id="log"></pre></details>
@@ -51,14 +56,21 @@ function hello() {               // 0x50: seconds since midnight, then eSync's f
   b[18] = 1;
   return b;
 }
+const LEVELS = ['Off', '+Eco', 'Eco', 'Std', 'High', 'Expw'];
+const dist = km => Math.round(km / 1.609344) + ' miles (' + Math.round(km) + ' km)';
+// Reply 0x21 holds the motor's serial number in bytes 7-9, so it is hidden in the log.
+const safe = b => b[0] === 0x21 ? hex(b.slice(0, 6)) + '[serial hidden]' + hex(b.slice(9)) : hex(b);
 function onData(e) {
   const v = e.target.value, b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-  log('RX', b);
+  log('RX', safe(b));
+  if (b[0] === 0x11 && b.length > 2) { $('odo').textContent = 'Total distance: ' + dist(b[1] | b[2] << 8); return; }
   if (b.length < 16 || b[0] !== 0x10) return;
   if (b[10] > 100) { say('Unexpected battery value: ' + b[10]); return; }
   $('pct').textContent = b[10] + '%';
   $('pct').classList.remove('stale');
-  $('extra').textContent = 'Assist: ' + (b[15] === 0 ? 'Off' : b[15]);
+  $('extra').textContent = 'Assist: ' + (LEVELS[b[15]] || b[15]);
+  const range = b[11] | b[12] << 8;            // tenths of a km; 65535 = not available (assist off)
+  $('range').textContent = 'Range: ' + (range === 0xFFFF ? '--' : dist(range / 10));
   last = Date.now();
   say('Connected');
 }
@@ -96,7 +108,8 @@ async function connect() {
     session++;
     log('ERR', String(err));
     if (device && device.gatt.connected) device.gatt.disconnect();
-    say(err.name === 'NotFoundError' ? 'No bike chosen. Tap Connect to retry.' : err.message);
+    say(/globally disabled/i.test(err.message) ? 'This browser has Web Bluetooth switched off. Open this page in Google Chrome.'
+      : err.name === 'NotFoundError' ? 'No bike chosen. Tap Connect to retry.' : err.message);
     $('go').disabled = false;
   }
 }
@@ -105,6 +118,11 @@ $('copy').onclick = async () => {
   try { await navigator.clipboard.writeText(lines.join('\n')); $('copy').textContent = 'Copied'; }
   catch { $('copy').textContent = 'Copy failed: select the text instead'; }
 };
+if ('serviceWorker' in navigator && location.protocol === 'https:' || location.hostname === 'localhost') {
+  navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready)
+    .then(() => { $('offline').textContent = 'Saved for offline use ✓'; })
+    .catch(() => { $('offline').textContent = 'Not saved for offline use'; });
+}
 </script>
 </body>
 </html>
