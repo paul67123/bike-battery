@@ -10,7 +10,11 @@ main{max-width:30rem;margin:auto;padding:1.5rem 1rem}
 #pct{font-size:36vw;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
 @media(min-width:30rem){#pct{font-size:10rem}}
 .stale{opacity:.35}
-#extra,#range,#odo{font-size:20px}
+#extra,#trip,#odo{font-size:22px}
+#trip{font-weight:600}
+h2{font-size:18px;margin:1.25rem 0 .25rem}
+ol,ul{margin:.25rem 0;padding-left:1.4rem}
+li{margin:.35rem 0}
 #offline{font-size:15px;color:#c3ccd4}
 #status{min-height:3em;color:#c3ccd4}
 button{font:inherit;min-height:60px;width:100%;border:0;border-radius:12px;margin:.5rem 0;background:#2f81f7;color:#fff;font-weight:600}
@@ -25,11 +29,52 @@ pre{font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:16rem;ov
 <main>
 <div id="pct" class="stale">--%</div>
 <div id="extra">Assist: --</div>
-<div id="range">Range: --</div>
-<div id="odo">Total distance: --</div>
+<div id="trip">Trip: --</div>
+<div id="odo">Total: --</div>
 <p id="status" role="status">Close eSync, switch the bike on, then tap Connect.</p>
 <button id="go">Connect</button>
+<button id="reset" class="alt" disabled>Reset trip</button>
 <p id="offline"></p>
+<details id="guide"><summary>How to use</summary>
+<p>Shows the battery level of a Yamaha e-bike fitted with the Interface X control. Stop riding before you use your phone.</p>
+<h2>What you need</h2>
+<ul>
+<li>An Android phone with Google Chrome. iPhones don't support this, and Brave blocks it unless you change a setting.</li>
+<li>The Interface X set to its YEP1.0 wireless mode.</li>
+<li>eSync and any other bike app closed on every phone nearby.</li>
+</ul>
+<h2>Set YEP1.0 (once only)</h2>
+<ol>
+<li>With the bike on and stationary, hold Select for at least 2 seconds.</li>
+<li>Find Wireless: the first assist light and all four battery lights flash. Press assist up or down if you see something else.</li>
+<li>Press Select briefly.</li>
+<li>Press assist up or down until the fourth assist light is blue.</li>
+<li>Press Select briefly to save.</li>
+</ol>
+<h2>Connect</h2>
+<ol>
+<li>Switch the bike on and tap Connect.</li>
+<li>Choose the name starting "Yamaha". Allow Nearby devices if Android asks.</li>
+<li>Wait about 10 seconds for the battery level.</li>
+</ol>
+<p>To disconnect, close this page. If the bike isn't listed, turn the phone's Bluetooth off and on, then try again.</p>
+<h2>What the figures mean</h2>
+<ul>
+<li><b>Battery:</b> the percentage reported by the bike. If it fades, it is out of date.</li>
+<li><b>Assist:</b> the current assist level.</li>
+<li><b>Total:</b> the odometer reading reported by the Yamaha unit, converted to miles.</li>
+<li><b>Trip:</b> how far that odometer has moved since you last tapped Reset trip, or since you first connected. Yamaha reports only whole kilometres, so the trip moves in steps of about 0.6 miles and can be out by up to that much. It is saved on this phone when you close the page, but clearing Chrome's site data starts it again from zero.</li>
+</ul>
+<h2>Use without internet</h2>
+<p>Open this page once online and wait for "Saved for offline use". You can then add it to your home screen from Chrome's menu.</p>
+<h2>Please note</h2>
+<ul>
+<li>This is an unofficial tool, not made or approved by Yamaha. Use it at your own risk.</li>
+<li>It has been tested on one bike, with a PW-X3 motor and Interface X.</li>
+<li>When it connects, it sends the bike eSync's default heart rate, RPM and calorie settings. If you have changed those in eSync, check them there afterwards.</li>
+<li>Bike data stays on your phone.</li>
+</ul>
+</details>
 <details><summary>Raw data (for testing)</summary>
 <button id="copy" class="alt">Copy log</button>
 <pre id="log"></pre></details>
@@ -57,20 +102,33 @@ function hello() {               // 0x50: seconds since midnight, then eSync's f
   return b;
 }
 const LEVELS = ['Off', '+Eco', 'Eco', 'Std', 'High', 'Expw'];
-const dist = km => Math.round(km / 1.609344) + ' miles (' + Math.round(km) + ' km)';
+const miles = km => km / 1.609344;
+// Trip starts are saved on this phone, one per bike name, until Reset trip is tapped.
+// The name is used because Chrome's device id can change each time the page is opened.
+let odo = null, trips = {};
+try { trips = JSON.parse(localStorage.getItem('trips')) || {}; } catch {}
+function setTrip(start) {
+  trips[device.name] = start;
+  try { localStorage.setItem('trips', JSON.stringify(trips)); } catch {}
+}
+function onOdometer(km) {              // whole km
+  odo = km;
+  if (!(trips[device.name] <= km)) setTrip(km);   // first time, or odometer has gone backwards
+  $('odo').textContent = 'Total: ' + Math.round(miles(km)) + ' miles';
+  $('trip').textContent = 'Trip: ' + miles(km - trips[device.name]).toFixed(1) + ' miles';
+  $('reset').disabled = false;
+}
 // Reply 0x21 holds the motor's serial number in bytes 7-9, so it is hidden in the log.
 const safe = b => b[0] === 0x21 ? hex(b.slice(0, 6)) + '[serial hidden]' + hex(b.slice(9)) : hex(b);
 function onData(e) {
   const v = e.target.value, b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
   log('RX', safe(b));
-  if (b[0] === 0x11 && b.length > 2) { $('odo').textContent = 'Total distance: ' + dist(b[1] | b[2] << 8); return; }
+  if (b[0] === 0x11 && b.length > 2) { onOdometer(b[1] | b[2] << 8); return; }
   if (b.length < 16 || b[0] !== 0x10) return;
   if (b[10] > 100) { say('Unexpected battery value: ' + b[10]); return; }
   $('pct').textContent = b[10] + '%';
   $('pct').classList.remove('stale');
   $('extra').textContent = 'Assist: ' + (LEVELS[b[15]] || b[15]);
-  const range = b[11] | b[12] << 8;            // tenths of a km; 65535 = not available (assist off)
-  $('range').textContent = 'Range: ' + (range === 0xFFFF ? '--' : dist(range / 10));
   last = Date.now();
   say('Connected');
 }
@@ -114,6 +172,7 @@ async function connect() {
   }
 }
 $('go').onclick = connect;
+$('reset').onclick = () => { setTrip(odo); onOdometer(odo); };
 $('copy').onclick = async () => {
   try { await navigator.clipboard.writeText(lines.join('\n')); $('copy').textContent = 'Copied'; }
   catch { $('copy').textContent = 'Copy failed: select the text instead'; }
