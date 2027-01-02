@@ -15,13 +15,17 @@ main{max-width:30rem;margin:auto;padding:1.5rem 1rem}
 h2{font-size:18px;margin:1.25rem 0 .25rem}
 ol,ul{margin:.25rem 0;padding-left:1.4rem}
 li{margin:.35rem 0}
-#offline{font-size:15px;color:#c3ccd4}
+#offline,#autonote{font-size:15px;color:#c3ccd4}
+#autonote{margin:0 0 .5rem}
 #status{min-height:3em;color:#c3ccd4}
 button{font:inherit;min-height:60px;width:100%;border:0;border-radius:12px;margin:.5rem 0;background:#2f81f7;color:#fff;font-weight:600}
 button.alt{background:#2b333b}
 button:disabled{opacity:.5}
+.tick{display:flex;align-items:center;justify-content:center;gap:.75rem;min-height:52px}
+.tick input{width:26px;height:26px;margin:0;flex:none;accent-color:#2f81f7}
 details{text-align:left;margin-top:1rem}
 summary{padding:.75rem 0}
+code{word-break:break-all}
 pre{font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:16rem;overflow:auto;background:#1a2026;padding:.5rem}
 </style>
 </head>
@@ -33,6 +37,8 @@ pre{font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:16rem;ov
 <div id="odo">Total: --</div>
 <p id="status" role="status">Close eSync, switch the bike on, then tap Connect.</p>
 <button id="go">Connect</button>
+<label class="tick"><input type="checkbox" id="auto" checked> Connect automatically to last bike</label>
+<p id="autonote" hidden>Reconnects if the signal drops. To connect when the page opens, change one Chrome setting: see How to use.</p>
 <button id="reset" class="alt" disabled>Reset trip</button>
 <p id="offline"></p>
 <details id="guide"><summary>How to use</summary>
@@ -58,6 +64,15 @@ pre{font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:16rem;ov
 <li>Wait about 10 seconds for the battery level.</li>
 </ol>
 <p>To disconnect, close this page. If the bike isn't listed, turn the phone's Bluetooth off and on, then try again.</p>
+<h2>Connect automatically</h2>
+<p>With the box ticked, the page reconnects to the last bike if the signal drops. It looks only while the page is on screen.</p>
+<p>To make it connect when you open the page too, change this Chrome setting once:</p>
+<ol>
+<li>Type <code>chrome://flags/#enable-web-bluetooth-new-permissions-backend</code> into Chrome's address bar.</li>
+<li>Set "Use the new permissions backend for Web Bluetooth" to Enabled, then tap Relaunch.</li>
+<li>Open this page, tap Connect and choose your bike once more.</li>
+</ol>
+<p>This is an experimental Chrome setting, so a Chrome update could change or remove it. Close this page or untick the box before you use eSync.</p>
 <h2>What the figures mean</h2>
 <ul>
 <li><b>Battery:</b> the percentage reported by the bike. If it fades, it is out of date.</li>
@@ -94,6 +109,8 @@ function log(tag, b) {
   $('log').textContent = lines.slice(-60).join('\n');
 }
 function say(t) { $('status').textContent = t; }
+function load(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } }
+function save(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} }
 function command(...start) { const b = new Uint8Array(20); b.set(start); return b; }
 function hello() {               // 0x50: seconds since midnight, then eSync's fixed values
   const d = new Date(), s = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
@@ -105,12 +122,8 @@ const LEVELS = ['Off', '+Eco', 'Eco', 'Std', 'High', 'Expw'];
 const miles = km => km / 1.609344;
 // Trip starts are saved on this phone, one per bike name, until Reset trip is tapped.
 // The name is used because Chrome's device id can change each time the page is opened.
-let odo = null, trips = {};
-try { trips = JSON.parse(localStorage.getItem('trips')) || {}; } catch {}
-function setTrip(start) {
-  trips[device.name] = start;
-  try { localStorage.setItem('trips', JSON.stringify(trips)); } catch {}
-}
+let odo = null, trips = load('trips') || {};
+function setTrip(start) { trips[device.name] = start; save('trips', trips); }
 function onOdometer(km) {              // whole km
   odo = km;
   if (!(trips[device.name] <= km)) setTrip(km);   // first time, or odometer has gone backwards
@@ -130,16 +143,59 @@ function onData(e) {
   $('pct').classList.remove('stale');
   $('extra').textContent = 'Assist: ' + (LEVELS[b[15]] || b[15]);
   last = Date.now();
+  if (!lastBike || lastBike.id !== device.id) save('lastBike', lastBike = { id: device.id, name: device.name });
   say('Connected');
 }
-async function connect() {
+
+// Automatic connection to the last bike that gave a battery reading.
+// Connect is disabled while connecting or connected, so that also tells us when not to look.
+let lastBike = load('lastBike'), scan = null, retryTimer = 0;
+const canRemember = !!(navigator.bluetooth && navigator.bluetooth.getDevices);   // needs a Chrome flag
+function stopLooking() { clearTimeout(retryTimer); if (scan) scan.abort(); scan = null; }
+function retrySoon() { clearTimeout(retryTimer); retryTimer = setTimeout(autoConnect, 4000); }
+function isLast(d) { return !!(d && lastBike && (d.id === lastBike.id || d.name === lastBike.name)); }
+function nearby(d, signal) {           // resolves when the bike is heard, or if Chrome can't listen
+  return new Promise(done => {
+    d.addEventListener('advertisementreceived', done, { once: true, signal });
+    signal.addEventListener('abort', done);
+    d.watchAdvertisements({ signal }).catch(err => { if (!signal.aborted) log('SCAN', String(err)); done(); });
+  });
+}
+async function autoConnect() {
+  if (!$('auto').checked || !lastBike || $('go').disabled || document.hidden) return;
+  stopLooking();
+  const signal = (scan = new AbortController()).signal;
+  try {
+    let d = isLast(device) ? device : null;      // still known after a dropped signal
+    if (!d) {
+      if (!canRemember) return;
+      const known = await navigator.bluetooth.getDevices();
+      d = known.find(x => x.id === lastBike.id) || known.find(x => x.name === lastBike.name);
+      if (signal.aborted) return;
+      if (!d) { say('Tap Connect and choose your bike once more, so that Chrome remembers it.'); return; }
+    }
+    if (d.watchAdvertisements) { say('Looking for ' + d.name + '…'); await nearby(d, signal); }
+    if (!signal.aborted) connect(d);
+  } catch (err) {
+    if (signal.aborted) return;
+    log('ERR', String(err));
+    retrySoon();
+  }
+}
+
+async function connect(known) {
+  stopLooking();
   const me = ++session;
+  let chosen = known;
   $('go').disabled = true;
   try {
     if (!navigator.bluetooth) throw new Error('This browser has no Web Bluetooth. Use Chrome on Android, on an https:// page.');
-    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Yamaha' }], optionalServices: [SERVICE] });
+    if (!chosen) chosen = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Yamaha' }], optionalServices: [SERVICE] });
+    device = chosen;
     device.ongattserverdisconnected = () => {
-      session++; $('pct').classList.add('stale'); $('go').disabled = false; say('Disconnected. Tap Connect to retry.');
+      session++; $('pct').classList.add('stale'); $('go').disabled = false;
+      if ($('auto').checked && isLast(chosen)) { say('Disconnected. Trying again…'); retrySoon(); }
+      else say('Disconnected. Tap Connect to retry.');
     };
     say('Connecting…');
     const svc = await (await device.gatt.connect()).getPrimaryService(SERVICE);
@@ -165,18 +221,28 @@ async function connect() {
     if (me !== session) return;
     session++;
     log('ERR', String(err));
-    if (device && device.gatt.connected) device.gatt.disconnect();
+    if (chosen && chosen.gatt.connected) chosen.gatt.disconnect();
+    $('go').disabled = false;
+    if ($('auto').checked && isLast(chosen)) { say('Could not connect. Trying again…'); retrySoon(); return; }
     say(/globally disabled/i.test(err.message) ? 'This browser has Web Bluetooth switched off. Open this page in Google Chrome.'
       : err.name === 'NotFoundError' ? 'No bike chosen. Tap Connect to retry.' : err.message);
-    $('go').disabled = false;
   }
 }
-$('go').onclick = connect;
+$('go').onclick = () => connect();
 $('reset').onclick = () => { setTrip(odo); onOdometer(odo); };
 $('copy').onclick = async () => {
   try { await navigator.clipboard.writeText(lines.join('\n')); $('copy').textContent = 'Copied'; }
   catch { $('copy').textContent = 'Copy failed: select the text instead'; }
 };
+$('auto').checked = load('auto') !== false;      // ticked unless it has been unticked on this phone
+$('autonote').hidden = canRemember;
+$('auto').onchange = () => {
+  save('auto', $('auto').checked);
+  if ($('auto').checked) autoConnect();
+  else { stopLooking(); if (!$('go').disabled) say('Tap Connect to choose your bike.'); }
+};
+document.addEventListener('visibilitychange', () => document.hidden ? stopLooking() : autoConnect());
+autoConnect();
 if ('serviceWorker' in navigator && location.protocol === 'https:' || location.hostname === 'localhost') {
   navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready)
     .then(() => { $('offline').textContent = 'Saved for offline use ✓'; })
